@@ -3,3 +3,7 @@ flask-cors
 python-dotenv
 google-genai
 gunicorn
+posthog~=8.0
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-exporter-otlp

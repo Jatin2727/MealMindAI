@@ -1,6 +1,10 @@
+import atexit
+import logging
 import os
 import re
 import sqlite3
+import sys
+import uuid
 from pathlib import Path
 from functools import wraps
 
@@ -8,6 +12,12 @@ from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 from dotenv import load_dotenv
 from google import genai
+from posthog import Posthog
+from posthog.ai.gemini import Client as PostHogGeminiClient
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.resources import Resource
 
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -30,8 +40,63 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY not found. Please add it to backend/.env")
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+posthog_project_token = os.getenv("POSTHOG_PROJECT_TOKEN", "").strip()
+posthog_host = os.getenv("POSTHOG_HOST", "").strip() or None
+is_development = (
+    os.getenv("FLASK_DEBUG") == "1"
+    or os.getenv("FLASK_ENV") == "development"
+)
+
+if not posthog_project_token and is_development:
+    print(
+        "POSTHOG_PROJECT_TOKEN variable required by PostHog is missing or un-configured, this causes events to be silently missed. This error stops appearing once POSTHOG_PROJECT_TOKEN is configured",
+        file=sys.stderr,
+    )
+
+posthog_client = (
+    Posthog(
+        posthog_project_token,
+        host=posthog_host,
+        privacy_mode=False,
+    )
+    if posthog_project_token
+    else None
+)
+
+if posthog_client:
+    atexit.register(posthog_client.shutdown)
+
+# This handler is deliberately attached only to the logger below, so existing Flask,
+# library, and application logs remain on their current outputs and are not exported.
+posthog_log_logger = logging.getLogger("mealmind.posthog.logs")
+posthog_log_logger.setLevel(logging.INFO)
+posthog_log_logger.propagate = False
+
+if posthog_project_token and posthog_host:
+    posthog_log_provider = LoggerProvider(
+        resource=Resource.create({
+            "service.name": "mealmind-api",
+            "deployment.environment": os.getenv("FLASK_ENV", "production"),
+        })
+    )
+    posthog_log_provider.add_log_record_processor(
+        BatchLogRecordProcessor(
+            OTLPLogExporter(
+                endpoint=f"{posthog_host.rstrip('/')}/i/v1/logs",
+                headers={"Authorization": f"Bearer {posthog_project_token}"},
+            )
+        )
+    )
+    posthog_log_logger.addHandler(LoggingHandler(logger_provider=posthog_log_provider))
+    atexit.register(posthog_log_provider.shutdown)
+
+client = (
+    PostHogGeminiClient(api_key=GEMINI_API_KEY, posthog_client=posthog_client)
+    if posthog_client
+    else genai.Client(api_key=GEMINI_API_KEY)
+)
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+AI_SESSION_ID = f"recipe-generation-{uuid.uuid4()}"
 
 app = Flask(__name__)
 CORS(app)  # allows requests from the React Native app
@@ -331,10 +396,20 @@ IMPORTANT RULES:
 - Do not add unrelated introductions or unnecessary conversation.
 """
 
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=prompt
-        )
+        generation_kwargs = {
+            "model": MODEL_NAME,
+            "contents": prompt,
+        }
+        if posthog_client:
+            generation_kwargs.update({
+                "posthog_distinct_id": str(g.current_user["id"]),
+                "posthog_trace_id": str(uuid.uuid4()),
+                "posthog_properties": {
+                    "$ai_session_id": AI_SESSION_ID,
+                },
+            })
+
+        response = client.models.generate_content(**generation_kwargs)
 
         recipe_text = response.text
 
@@ -344,6 +419,14 @@ IMPORTANT RULES:
                 "error": "Gemini returned an empty response. Please try again."
             }), 502
 
+        posthog_log_logger.info(
+            "recipe_generation_completed",
+            extra={
+                "event": "recipe_generation_completed",
+                "status": "success",
+                "food_preference": preference,
+            },
+        )
         return jsonify({
             "success": True,
             "recipe": recipe_text,
@@ -351,6 +434,14 @@ IMPORTANT RULES:
         }), 200
 
     except Exception as error:
+        posthog_log_logger.error(
+            "recipe_generation_failed",
+            extra={
+                "event": "recipe_generation_failed",
+                "status": "failed",
+                "error_type": type(error).__name__,
+            },
+        )
         print("Recipe Generation Error:", str(error))
         return jsonify({
             "success": False,
