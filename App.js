@@ -14,6 +14,8 @@ import {
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { PostHogProvider } from "posthog-react-native";
+import { posthog } from "./src/config/posthog";
 
 // Your PC's LAN IP (run `ipconfig`). Phone and PC must be on the same Wi-Fi.
 // Android emulator: use "http://10.0.2.2:5000" instead.
@@ -524,7 +526,7 @@ function AuthScreen({ onAuthSuccess }) {
           : { name: cleanName, email: cleanEmail, password },
       });
 
-      await onAuthSuccess(data.token, data.user);
+      await onAuthSuccess(data.token, data.user, isLogin ? "login" : "registration");
     } catch (error) {
       Alert.alert(isLogin ? "Login failed" : "Sign up failed", error.message);
       setBusy(false);
@@ -740,12 +742,27 @@ function MealMindMain({ user, token, onLogout }) {
     ]);
   };
 
+  const selectRecipe = (recipe) => {
+    setSelectedRecipe(recipe);
+    posthog?.capture("recipe_viewed", {
+      recipe_id: recipe.id,
+      recipe_category: recipe.category,
+      food_type: recipe.foodType,
+    });
+  };
+
   const toggleSaved = (recipeId) => {
+    const isSaved = saved.includes(recipeId);
+    const recipe = allRecipes.find((item) => item.id === recipeId);
+
     setSaved((old) =>
-      old.includes(recipeId)
-        ? old.filter((id) => id !== recipeId)
-        : [...old, recipeId]
+      isSaved ? old.filter((id) => id !== recipeId) : [...old, recipeId]
     );
+    posthog?.capture("recipe_saved", {
+      recipe_id: recipeId,
+      recipe_category: recipe?.category,
+      is_saved: !isSaved,
+    });
   };
 
   const addRecipeIngredients = (recipe) => {
@@ -763,12 +780,22 @@ function MealMindMain({ user, token, onLogout }) {
       return [...old, ...uniqueItems];
     });
 
+    posthog?.capture("recipe_ingredients_added_to_groceries", {
+      recipe_id: recipe.id,
+      recipe_category: recipe.category,
+      ingredient_count: recipe.ingredients.length,
+    });
     Alert.alert("Added to groceries", "Recipe ingredients have been added to your list.");
   };
 
   const addToMealPlan = (recipe) => {
     const todayKey = getLocalDateKey();
     setMealPlan((old) => ({ ...old, [todayKey]: recipe.id }));
+    posthog?.capture("meal_planned", {
+      recipe_id: recipe.id,
+      recipe_category: recipe.category,
+      food_type: recipe.foodType,
+    });
     Alert.alert("Meal planned!", `${recipe.name} has been added to today's plan.`);
   };
 
@@ -784,15 +811,21 @@ function MealMindMain({ user, token, onLogout }) {
       },
     ]);
 
+    posthog?.capture("grocery_item_added", { source: "manual" });
     setNewItem("");
   };
 
   const toggleGrocery = (id) => {
+    const grocery = groceries.find((item) => item.id === id);
+
     setGroceries((old) =>
       old.map((item) =>
         item.id === id ? { ...item, checked: !item.checked } : item
       )
     );
+    posthog?.capture("grocery_item_completion_changed", {
+      is_completed: !grocery?.checked,
+    });
   };
 
   const deleteGrocery = (id) => {
@@ -841,7 +874,18 @@ function MealMindMain({ user, token, onLogout }) {
       };
 
       setAiRecipe(recipe);
+      posthog?.capture("ai_recipe_generated", {
+        food_preference: aiPreference,
+        ingredient_count: recipe.ingredients.length,
+      });
+      posthog?.logger.info("ai_recipe_generation_completed", {
+        food_preference: aiPreference,
+        ingredient_count: recipe.ingredients.length,
+      });
     } catch (error) {
+      posthog?.logger.warn("ai_recipe_generation_failed", {
+        error_category: error.status === 401 ? "unauthorized" : "request_failed",
+      });
       if (error.status === 401) {
         Alert.alert("Session expired", "Please log in again.", [
           { text: "OK", onPress: onLogout },
@@ -865,6 +909,9 @@ function MealMindMain({ user, token, onLogout }) {
     setSaved((old) =>
       old.includes(aiRecipe.id) ? old : [...old, aiRecipe.id]
     );
+    posthog?.capture("ai_recipe_saved", {
+      food_preference: aiRecipe.foodType,
+    });
 
     Alert.alert("Recipe saved!", "You can find it in your Saved recipes.");
   };
@@ -928,7 +975,7 @@ function MealMindMain({ user, token, onLogout }) {
       key={recipe.id}
       style={styles.recipeCard}
       activeOpacity={0.85}
-      onPress={() => setSelectedRecipe(recipe)}
+      onPress={() => selectRecipe(recipe)}
     >
       <View style={[styles.recipeImage, { backgroundColor: recipe.color || LIGHT_GREEN }]}>
         <Text style={styles.recipeEmoji}>{recipe.emoji || "🍽️"}</Text>
@@ -1264,7 +1311,7 @@ function MealMindMain({ user, token, onLogout }) {
               {todayRecipe.category} · {todayRecipe.time} min
             </Text>
           </View>
-          <TouchableOpacity onPress={() => setSelectedRecipe(todayRecipe)}>
+          <TouchableOpacity onPress={() => selectRecipe(todayRecipe)}>
             <Text style={styles.viewText}>View →</Text>
           </TouchableOpacity>
         </View>
@@ -1646,6 +1693,18 @@ function MealMindMain({ user, token, onLogout }) {
 // ROOT: SESSION RESTORE + LOGIN GATE
 // --------------------------------------------------
 
+// The API serializes the database primary key in every authenticated user response.
+// Keep PII on the person record, while using that stable key as the distinct id.
+const identifyUser = (identifiedUser) => {
+  if (identifiedUser?.id == null) return;
+
+  const personProperties = {};
+  if (typeof identifiedUser.name === "string") personProperties.name = identifiedUser.name;
+  if (typeof identifiedUser.email === "string") personProperties.email = identifiedUser.email;
+
+  posthog?.identify(String(identifiedUser.id), { $set: personProperties });
+};
+
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [token, setToken] = useState(null);
@@ -1666,6 +1725,7 @@ export default function App() {
           // Ask the server whether the saved token is still valid
           const data = await apiRequest("/me", { token: storedToken, timeout: 8000 });
           await AsyncStorage.setItem(USER_KEY, JSON.stringify(data.user));
+          identifyUser(data.user);
           setToken(storedToken);
           setUser(data.user);
         } catch (error) {
@@ -1674,8 +1734,10 @@ export default function App() {
             await AsyncStorage.multiRemove([TOKEN_KEY, USER_KEY]);
           } else if (storedUser) {
             // Server unreachable -> keep the user signed in with cached details
+            const cachedUser = JSON.parse(storedUser);
+            identifyUser(cachedUser);
             setToken(storedToken);
-            setUser(JSON.parse(storedUser));
+            setUser(cachedUser);
           }
         }
       } catch (error) {
@@ -1688,11 +1750,14 @@ export default function App() {
     restoreSession();
   }, []);
 
-  const handleAuthSuccess = useCallback(async (newToken, newUser) => {
+  const handleAuthSuccess = useCallback(async (newToken, newUser, authMethod) => {
     await AsyncStorage.multiSet([
       [TOKEN_KEY, newToken],
       [USER_KEY, JSON.stringify(newUser)],
     ]);
+    identifyUser(newUser);
+    posthog?.capture("user_authenticated", { auth_method: authMethod });
+    posthog?.logger.info("authentication_completed", { auth_method: authMethod });
     setToken(newToken);
     setUser(newUser);
   }, []);
@@ -1703,25 +1768,21 @@ export default function App() {
     } catch (error) {
       console.log("Logout storage error:", error);
     }
+    posthog?.capture("user_logged_out");
+    posthog?.reset();
     setToken(null);
     setUser(null);
   }, []);
 
-  if (booting) {
-    return (
-      <SafeAreaView style={[styles.safeArea, styles.centered]}>
-        <StatusBar backgroundColor="#F7F8F3" barStyle="dark-content" />
-        <Text style={{ fontSize: 48 }}>🥑</Text>
-        <ActivityIndicator size="large" color={GREEN} style={{ marginTop: 18 }} />
-      </SafeAreaView>
-    );
-  }
-
-  if (!token || !user) {
-    return <AuthScreen onAuthSuccess={handleAuthSuccess} />;
-  }
-
-  return (
+  const appTree = booting ? (
+    <SafeAreaView style={[styles.safeArea, styles.centered]}>
+      <StatusBar backgroundColor="#F7F8F3" barStyle="dark-content" />
+      <Text style={{ fontSize: 48 }}>🥑</Text>
+      <ActivityIndicator size="large" color={GREEN} style={{ marginTop: 18 }} />
+    </SafeAreaView>
+  ) : !token || !user ? (
+    <AuthScreen onAuthSuccess={handleAuthSuccess} />
+  ) : (
     <MealMindMain
       key={user.id}
       user={user}
@@ -1729,6 +1790,8 @@ export default function App() {
       onLogout={handleLogout}
     />
   );
+
+  return posthog ? <PostHogProvider client={posthog}>{appTree}</PostHogProvider> : appTree;
 }
 
 const styles = StyleSheet.create({
